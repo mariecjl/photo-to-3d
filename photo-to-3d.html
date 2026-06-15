@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Photo → 3D Scene</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0d12; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #e7e9ee; overflow: hidden; }
+  #scene { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  #scene:active { cursor: grabbing; }
+
+  .hidden { display: none !important; }
+
+  /* Upload overlay */
+  #drop {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(120% 120% at 50% 30%, #141824 0%, #0b0d12 70%);
+    transition: background .15s ease;
+  }
+  #drop.dragging { background: radial-gradient(120% 120% at 50% 30%, #1d2740 0%, #0b0d12 70%); }
+  .card {
+    width: min(440px, 88vw); padding: 36px 32px; text-align: center;
+    border: 1px dashed #2d3346; border-radius: 18px; background: rgba(255,255,255,.02);
+  }
+  .card h1 { font-size: 20px; font-weight: 650; margin: 0 0 6px; }
+  .card p { margin: 0 0 22px; color: #8b91a3; font-size: 14px; line-height: 1.5; }
+  .btn {
+    appearance: none; border: 0; cursor: pointer; font: inherit; font-weight: 600;
+    padding: 11px 20px; border-radius: 11px; background: #4f7cff; color: white;
+  }
+  .btn:hover { background: #5d87ff; }
+  .btn.secondary { background: #20263a; color: #d4d8e4; }
+  .btn.secondary:hover { background: #2a3150; }
+
+  /* Status toast */
+  #status {
+    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
+    width: min(360px, 86vw);
+    background: rgba(16,19,28,.92); border: 1px solid #262c3e; backdrop-filter: blur(8px);
+    padding: 12px 16px; border-radius: 12px; font-size: 13px;
+    box-shadow: 0 8px 30px rgba(0,0,0,.4);
+  }
+  #status .line { display: flex; align-items: center; gap: 11px; }
+  .spinner { flex: 0 0 auto; width: 15px; height: 15px; border-radius: 50%; border: 2px solid #39405a; border-top-color: #6f93ff; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #bar { height: 4px; margin-top: 10px; border-radius: 4px; background: #20263a; overflow: hidden; }
+  #bar > i { display: block; height: 100%; width: 0%; background: #4f7cff; transition: width .2s ease; }
+  #bar.hidden { display: none; }
+
+  /* Control panel */
+  #panel {
+    position: fixed; top: 16px; right: 16px; width: 250px;
+    background: rgba(16,19,28,.88); border: 1px solid #262c3e; backdrop-filter: blur(10px);
+    border-radius: 14px; padding: 16px; font-size: 13px;
+    box-shadow: 0 8px 30px rgba(0,0,0,.4);
+  }
+  #panel .row { margin-bottom: 14px; }
+  #panel .row:last-child { margin-bottom: 0; }
+  #panel label { display: flex; justify-content: space-between; color: #9aa0b3; margin-bottom: 7px; }
+  #panel label span { color: #e7e9ee; }
+  input[type=range] { width: 100%; accent-color: #4f7cff; }
+  .check { display: flex; align-items: center; gap: 9px; color: #cdd2e0; cursor: pointer; }
+  .check input { accent-color: #4f7cff; width: 15px; height: 15px; }
+  .panel-btns { display: flex; gap: 8px; }
+  .panel-btns .btn { flex: 1; padding: 9px; font-size: 12.5px; }
+  .hint { color: #6c7488; }
+</style>
+
+<!-- Map bare module names to CDN URLs -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "@huggingface/transformers": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3/dist/transformers.min.js"
+  }
+}
+</script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div id="drop">
+    <div class="card">
+      <h1>Photo → 3D scene</h1>
+      <p>Drop in a photo (or click below). It builds a depth map, turns it into a 3D surface, and lets you drag to look around.</p>
+      <button class="btn" id="pickBtn">Choose a photo</button>
+      <input type="file" id="file" accept="image/*" hidden />
+    </div>
+  </div>
+
+  <div id="status" class="hidden">
+    <div class="line">
+      <div class="spinner"></div>
+      <span id="statusText">Loading…</span>
+    </div>
+    <div id="bar" class="hidden"><i></i></div>
+  </div>
+
+  <div id="panel" class="hidden">
+    <div class="row">
+      <label>Depth amount <span id="depthVal">1.0</span></label>
+      <input type="range" id="depth" min="0" max="2.5" step="0.05" value="1.0" />
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="trim" checked /> Trim stretched edges</label>
+    </div>
+    <div class="row">
+      <label>Edge cutoff <span id="cutVal">0.04</span></label>
+      <input type="range" id="cut" min="0.01" max="0.2" step="0.005" value="0.04" />
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="invert" /> Invert depth</label>
+    </div>
+    <div class="row panel-btns">
+      <button class="btn secondary" id="resetBtn">Reset view</button>
+      <button class="btn secondary" id="newBtn">New photo</button>
+    </div>
+  </div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { pipeline } from '@huggingface/transformers';
+
+// ---------- DOM ----------
+const $ = id => document.getElementById(id);
+const dropEl = $('drop'), statusEl = $('status'), statusText = $('statusText'), panel = $('panel');
+const fileInput = $('file');
+
+// ---------- Three.js setup ----------
+const renderer = new THREE.WebGLRenderer({ canvas: $('scene'), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0d12);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+let homeCamPos = new THREE.Vector3(0, 0, 5);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.enablePan = false;
+controls.rotateSpeed = 0.5;
+// Constrain the orbit so you "look around" the diorama without seeing its flat edges
+controls.minPolarAngle = Math.PI / 2 - 0.45;
+controls.maxPolarAngle = Math.PI / 2 + 0.45;
+controls.minAzimuthAngle = -0.5;
+controls.maxAzimuthAngle = 0.5;
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+(function loop() {
+  requestAnimationFrame(loop);
+  controls.update();
+  renderer.render(scene, camera);
+})();
+
+// ---------- Depth model (loaded once, reused) ----------
+let depthEstimator = null;
+
+// Tried in order. We pass NO explicit dtype so transformers.js picks a filename
+// that actually exists for each device (pinning e.g. 'fp16' can 404 -> CORS ->
+// a misleading "Failed to fetch"). WebGPU is ~10-50x faster; wasm defaults to a
+// quantized (q8-ish) model, the lighter CPU fallback.
+const BACKENDS = [
+  { device: 'webgpu' },
+  { device: 'wasm'   },
+];
+
+async function getEstimator() {
+  if (depthEstimator) return depthEstimator;
+
+  const progress = e => {
+    if (e.status === 'progress' && e.total) {
+      setProgress(e.progress, `Downloading ${e.file?.split('/').pop() ?? 'model'}`);
+    }
+  };
+
+  let lastErr = null;
+  for (const opts of BACKENDS) {
+    try {
+      setStatus(`Loading model (${opts.device})…`);
+      depthEstimator = await pipeline('depth-estimation', 'onnx-community/depth-anything-v2-small',
+        { ...opts, progress_callback: progress });
+      console.log(`[depth] running on ${opts.device}`);
+      setStatus(`Model ready (${opts.device})`);
+      return depthEstimator;
+    } catch (err) {
+      console.warn(`[depth] ${opts.device} failed:`, err);
+      lastErr = err;
+    }
+  }
+  throw lastErr ?? new Error('No backend could load the model');
+}
+
+// ---------- Pipeline: image -> depth -> mesh ----------
+let currentMesh = null;
+let baseDepths = null;   // cached 0..1 depth per vertex, so sliders don't re-run the model
+let origIndex = null;    // original triangle index, for edge trimming
+
+async function handleFile(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+
+  try {
+    showStatus('Loading model…');
+    const estimator = await getEstimator();
+
+    // Big phone photos cost memory and decode time for no visual gain here
+    // (the displacement grid is only ~220 cells wide). Cap the long side.
+    const url = await downscaledURL(file, 1280);
+
+    setStatus('Reading depth…');
+    hideProgress();
+    const out = await estimator(url);       // { depth: RawImage, ... }
+    const raw = out.depth;                  // grayscale, brighter = nearer
+
+    // Load the photo as a texture
+    const tex = await new THREE.TextureLoader().loadAsync(url);
+    tex.colorSpace = THREE.SRGBColorSpace;
+
+    buildScene(tex, raw);
+    hideStatus();
+    panel.classList.remove('hidden');
+    dropEl.classList.add('hidden');
+  } catch (err) {
+    console.error('[depth] failed:', err);
+    setStatus('Failed: ' + (err?.message ?? err));
+  }
+}
+
+// Returns an object-URL for the image, shrunk so its longest side <= maxSide.
+async function downscaledURL(file, maxSide) {
+  const bmp = await createImageBitmap(file);
+  const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  if (scale === 1) { bmp.close?.(); return URL.createObjectURL(file); }
+  const w = Math.round(bmp.width * scale), h = Math.round(bmp.height * scale);
+  const c = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+  bmp.close?.();
+  const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.92));
+  return URL.createObjectURL(blob);
+}
+
+function sampleDepth(raw, u, v) {
+  // PlaneGeometry uv has v=0 at bottom; image row 0 is the top -> flip v.
+  const x = Math.min(raw.width - 1, Math.max(0, Math.round(u * (raw.width - 1))));
+  const y = Math.min(raw.height - 1, Math.max(0, Math.round((1 - v) * (raw.height - 1))));
+  return raw.data[(y * raw.width + x) * raw.channels] / 255;
+}
+
+function buildScene(tex, raw) {
+  if (currentMesh) {
+    scene.remove(currentMesh);
+    currentMesh.geometry.dispose();
+    currentMesh.material.dispose();
+  }
+
+  const aspect = tex.image.width / tex.image.height;
+  const planeH = 2, planeW = 2 * aspect;
+  const segX = 220, segY = Math.max(1, Math.round(220 / aspect));
+
+  const geo = new THREE.PlaneGeometry(planeW, planeH, segX, segY);
+  const uv = geo.attributes.uv;
+
+  // Cache one depth value per vertex
+  baseDepths = new Float32Array(uv.count);
+  for (let i = 0; i < uv.count; i++) {
+    baseDepths[i] = sampleDepth(raw, uv.getX(i), uv.getY(i));
+  }
+  origIndex = Array.from(geo.index.array);
+
+  const mat = new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide });
+  currentMesh = new THREE.Mesh(geo, mat);
+  scene.add(currentMesh);
+
+  applyDepth();
+
+  // Frame the camera so the plane fills the view
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const distH = (planeH / 2) / Math.tan(vFov / 2);
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+  const distW = (planeW / 2) / Math.tan(hFov / 2);
+  const dist = Math.max(distH, distW) * 1.1;
+
+  homeCamPos = new THREE.Vector3(0, 0, dist);
+  controls.minDistance = dist * 0.5;
+  controls.maxDistance = dist * 1.4;
+  resetView();
+}
+
+// Recompute vertex Z (and optionally trim stretched triangles) without re-running the model
+function applyDepth() {
+  if (!currentMesh) return;
+  const scale = parseFloat($('depth').value);
+  const invert = $('invert').checked;
+  const trim = $('trim').checked;
+  const cutoff = parseFloat($('cut').value);
+
+  const pos = currentMesh.geometry.attributes.position;
+  for (let i = 0; i < baseDepths.length; i++) {
+    const d = invert ? 1 - baseDepths[i] : baseDepths[i];
+    pos.setZ(i, (d - 0.5) * scale);   // nearer (brighter) bulges toward camera
+  }
+  pos.needsUpdate = true;
+
+  if (trim) {
+    // Drop triangles that bridge a big depth gap — these are the "rubber sheet" stretches
+    const keep = [];
+    for (let t = 0; t < origIndex.length; t += 3) {
+      const a = origIndex[t], b = origIndex[t + 1], c = origIndex[t + 2];
+      const da = baseDepths[a], db = baseDepths[b], dc = baseDepths[c];
+      const spread = Math.max(da, db, dc) - Math.min(da, db, dc);
+      if (spread <= cutoff) keep.push(a, b, c);
+    }
+    currentMesh.geometry.setIndex(keep);
+  } else {
+    currentMesh.geometry.setIndex(origIndex.slice());
+  }
+}
+
+function resetView() {
+  camera.position.copy(homeCamPos);
+  controls.target.set(0, 0, 0);
+  controls.update();
+}
+
+// ---------- Status helpers ----------
+const barEl = document.getElementById('bar');
+const barFill = barEl.querySelector('i');
+function showStatus(t) { statusEl.classList.remove('hidden'); statusText.textContent = t; }
+function setStatus(t) { statusText.textContent = t; }
+function setProgress(pct, label) {
+  barEl.classList.remove('hidden');
+  barFill.style.width = Math.max(0, Math.min(100, pct)).toFixed(0) + '%';
+  if (label) statusText.textContent = `${label}… ${Math.round(pct)}%`;
+}
+function hideProgress() { barEl.classList.add('hidden'); barFill.style.width = '0%'; }
+function hideStatus() { statusEl.classList.add('hidden'); hideProgress(); }
+
+// ---------- Wiring ----------
+$('pickBtn').onclick = () => fileInput.click();
+fileInput.onchange = e => handleFile(e.target.files[0]);
+$('newBtn').onclick = () => {
+  panel.classList.add('hidden');
+  dropEl.classList.remove('hidden');
+};
+$('resetBtn').onclick = resetView;
+
+['depth', 'cut', 'trim', 'invert'].forEach(id => $(id).addEventListener('input', () => {
+  $('depthVal').textContent = parseFloat($('depth').value).toFixed(2);
+  $('cutVal').textContent = parseFloat($('cut').value).toFixed(3);
+  applyDepth();
+}));
+
+// Drag & drop
+addEventListener('dragover', e => { e.preventDefault(); dropEl.classList.add('dragging'); });
+addEventListener('dragleave', () => dropEl.classList.remove('dragging'));
+addEventListener('drop', e => {
+  e.preventDefault();
+  dropEl.classList.remove('dragging');
+  handleFile(e.dataTransfer.files[0]);
+});
+</script>
+</body>
+</html>
